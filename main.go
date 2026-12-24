@@ -18,14 +18,16 @@ import (
 var pool *pgxpool.Pool
 
 type customerResponse struct {
-	ID    int64  `json:"id"`
-	Name  string `json:"name"`
-	Phone string `json:"phone"`
+	ID      int64  `json:"id"`
+	Name    string `json:"name"`
+	Phone   string `json:"phone"`
+	Address string `json:"address"`
 }
 
 type createCustomerRequest struct {
-	Name  string `json:"name"`
-	Phone string `json:"phone"`
+	Name    string `json:"name"`
+	Phone   string `json:"phone"`
+	Address string `json:"address"`
 }
 
 type setMealRequest struct {
@@ -40,6 +42,15 @@ type mealResponse struct {
 	Date       string `json:"date"`
 	MealType   string `json:"meal_type"`
 	Status     string `json:"status"`
+}
+
+type mealBoardRow struct {
+	CustomerID int64  `json:"customer_id"`
+	Name       string `json:"name"`
+	Address    string `json:"address"`
+	Breakfast  string `json:"breakfast"`
+	Lunch      string `json:"lunch"`
+	Dinner     string `json:"dinner"`
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -68,7 +79,7 @@ func greet(w http.ResponseWriter, r *http.Request) {
 }
 
 func listCustomers(w http.ResponseWriter, r *http.Request) {
-	rows, err := pool.Query(r.Context(), "SELECT id,name,phone FROM customers ORDER BY id ")
+	rows, err := pool.Query(r.Context(), "SELECT id,name,phone,address FROM customers ORDER BY id ")
 	if err != nil {
 		log.Println("list customers: ", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
@@ -79,7 +90,7 @@ func listCustomers(w http.ResponseWriter, r *http.Request) {
 	customers := []customerResponse{}
 	for rows.Next() {
 		var c customerResponse
-		if err := rows.Scan(&c.ID, &c.Name, &c.Phone); err != nil {
+		if err := rows.Scan(&c.ID, &c.Name, &c.Phone, &c.Address); err != nil {
 			log.Println("scan customer:", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 			return
@@ -104,7 +115,7 @@ func customerByID(w http.ResponseWriter, r *http.Request) {
 	}
 	var res customerResponse
 
-	err = pool.QueryRow(r.Context(), "SELECT id,name,phone FROM customers WHERE id = $1", id).Scan(&res.ID, &res.Name, &res.Phone)
+	err = pool.QueryRow(r.Context(), "SELECT id,name,phone,address FROM customers WHERE id = $1", id).Scan(&res.ID, &res.Name, &res.Phone, &res.Address)
 
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "customer not found"})
@@ -126,12 +137,12 @@ func createCustomer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if input.Name == "" || input.Phone == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name and phone required"})
+	if input.Name == "" || input.Phone == "" || input.Address == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name, phone and address required"})
 		return
 	}
 	var id int64
-	err := pool.QueryRow(r.Context(), "INSERT INTO customers (name, phone) VALUES ($1,$2) RETURNING id", input.Name, input.Phone).Scan(&id)
+	err := pool.QueryRow(r.Context(), "INSERT INTO customers (name, phone, address) VALUES ($1,$2,$3) RETURNING id", input.Name, input.Phone, input.Address).Scan(&id)
 	if err != nil {
 		log.Println("insert customer: ", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
@@ -139,9 +150,10 @@ func createCustomer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusCreated, customerResponse{
-		ID:    id,
-		Name:  input.Name,
-		Phone: input.Phone,
+		ID:      id,
+		Name:    input.Name,
+		Phone:   input.Phone,
+		Address: input.Address,
 	})
 
 }
@@ -163,8 +175,8 @@ func setMeal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if input.MealType != "lunch" && input.MealType != "dinner" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "meal_type must be lunch or dinner"})
+	if input.MealType != "breakfast" && input.MealType != "lunch" && input.MealType != "dinner" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "meal_type must be breakfast, lunch or dinner"})
 		return
 	}
 
@@ -186,10 +198,71 @@ func setMeal(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, mealResponse{
 		CustomerID: input.CustomerID,
-		Date:       parsedDate.Format("2026-01-02"),
+		Date:       parsedDate.Format("2006-01-02"),
 		MealType:   input.MealType,
 		Status:     input.Status,
 	})
+
+}
+
+func getMeals(w http.ResponseWriter, r *http.Request) {
+	dateStr := r.URL.Query().Get("date")
+	if dateStr == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "date query parameter required"})
+		return
+	}
+	parsedDate, err := time.Parse("2006-01-02", dateStr)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "date must be YYYY-MM-DD"})
+		return
+	}
+	rows, err := pool.Query(r.Context(), `
+		SELECT
+			c.id,
+			c.name,
+			c.address,
+			COALESCE(breakfast.status,'pending') AS breakfast_status,
+			COALESCE(lunch.status, 'pending')  AS lunch_status,
+			COALESCE(dinner.status, 'pending') AS dinner_status
+		FROM customers c
+		LEFT JOIN meal_logs breakfast
+		  ON breakfast.customer_id = c.id
+		  AND breakfast.meal_date = $1
+ 		  AND breakfast.meal_type = 'breakfast'  
+		LEFT JOIN meal_logs lunch
+		  ON lunch.customer_id = c.id
+		 AND lunch.meal_date = $1
+		 AND lunch.meal_type = 'lunch'
+		LEFT JOIN meal_logs dinner
+		  ON dinner.customer_id = c.id
+		 AND dinner.meal_date = $1
+		 AND dinner.meal_type = 'dinner'
+		ORDER BY c.id
+	`, parsedDate)
+
+	if err != nil {
+		log.Println("get meals:", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	defer rows.Close()
+
+	board := []mealBoardRow{}
+	for rows.Next() {
+		var row mealBoardRow
+		if err := rows.Scan(&row.CustomerID, &row.Name, &row.Address, &row.Breakfast, &row.Lunch, &row.Dinner); err != nil {
+			log.Println("scan meal row:", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+			return
+		}
+		board = append(board, row)
+	}
+	if err := rows.Err(); err != nil {
+		log.Println("iterate meals:", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	writeJSON(w, http.StatusOK, board)
 
 }
 
@@ -204,13 +277,14 @@ func main() {
 	if err := pool.Ping(context.Background()); err != nil {
 		log.Println("cannot reach database: ", err)
 	}
-
 	http.HandleFunc("GET /healthz", healthz)
 	http.HandleFunc("GET /ping", ping)
 	http.HandleFunc("GET /greet", greet)
 	http.HandleFunc("GET /customers/{id}", customerByID)
 	http.HandleFunc("POST /customers", createCustomer)
 	http.HandleFunc("GET /customers", listCustomers)
+	http.HandleFunc("GET /meals", getMeals)
+	http.HandleFunc("POST /meals", setMeal)
 	log.Println("listening on http://localhost:8080")
 	if err := http.ListenAndServe(":8080", nil); err != nil {
 		log.Println("server error: ", err)
